@@ -355,7 +355,8 @@ tag (the numbering is explained on the
 [versioning](https://shibukawa.github.io/pgmem/versioning/) page; the
 current PostgreSQL 18 stable line starts at 1.18.0). PostgreSQL 18 tags
 (`v1.18.x`) come from `postgresql/18`; PostgreSQL 19 beta (`v0.19.x`) and
-stable (`v1.19.x`) tags come from `main`. Pushing the tag runs
+stable (`v1.19.x`) tags come from `main`. Tag with `scripts/tag-release.sh
+vX.Y.Z [commit]`, which refuses a commit its branch does not contain. Pushing the tag runs
 `.github/workflows/release.yml`. It cross-compiles `cmd/pgmem` for five
 platforms (`scripts/build-binaries.sh`), stamps the version into every
 manifest (`scripts/set-version.sh`), packs the archives, npm packages,
