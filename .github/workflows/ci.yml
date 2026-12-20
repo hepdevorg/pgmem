@@ -12,22 +12,46 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CI_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
-  go:
-    name: Go (${{ matrix.os }})
+  go-format:
+    name: Go formatting
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CI_HEAD }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: make fmt-check
+
+  go-lint:
+    name: Go vet
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - &go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: make lint
+
+  go-unit:
+    name: Go tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-      - name: Vet and gofmt
-        if: runner.os == 'Linux'
-        run: make vet
+      - *checkout
+      - *go
       - name: Test
         run: go test ./... -count=1
 
@@ -35,28 +59,26 @@ jobs:
     name: Language packages
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
+      - *checkout
+      - *go
       - name: Build pgmem for the package tests
         run: |
           scripts/build-binaries.sh host
           echo "PGMEM_BINARY=$PWD/dist/linux-amd64/pgmem" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Node.js
         working-directory: packages/node/core
         run: npm ci --omit=optional && npm test
 
-      - uses: astral-sh/setup-uv@v10.1.0
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - name: Python
         working-directory: packages/python
         run: uv run pytest -q
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
@@ -69,7 +91,7 @@ jobs:
     name: Release packaging (placeholder binaries, nothing uploaded)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - *checkout
       - name: Placeholder binaries and a test version
         run: |
           for target in darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
@@ -82,7 +104,7 @@ jobs:
       - name: GitHub Release archives
         run: VERSION=0.0.0 scripts/package-archives.sh
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: npm tarballs
@@ -97,13 +119,13 @@ jobs:
             fi
           done
 
-      - uses: astral-sh/setup-uv@v10.1.0
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - name: Wheels
         run: |
           scripts/build-python-wheels.sh
           uvx twine check --strict dist/wheels/*.whl
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
