@@ -1,3 +1,5 @@
 # The regression suites compare psql output line by line, so their files keep
 # LF in a Windows checkout too (core.autocrlf would add a CR to every line).
 testdata/** -text
+# pgaot.ModuleDigest hashes the generated backend's bytes as checked in.
+internal/aot/pgaot/** -text

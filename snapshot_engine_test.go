@@ -60,7 +60,8 @@ func TestModuleDigestIsCurrent(t *testing.T) {
 
 	var files []string
 	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() != "module_digest.go" {
+		if err == nil && !d.IsDir() && d.Name() != "module_digest.go" &&
+			(strings.HasSuffix(d.Name(), ".go") || d.Name() == "data.bin") {
 			files = append(files, "./"+filepath.ToSlash(strings.TrimPrefix(p, dir+string(filepath.Separator))))
 		}
 		return err
