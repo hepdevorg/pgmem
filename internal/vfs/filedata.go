@@ -13,8 +13,9 @@ const pageSize = 8192
 // few pages, not the segment.
 type fileData struct {
 	size int64
-	// pages[i] holds bytes [i*pageSize, (i+1)*pageSize); each is exactly
-	// pageSize long. A nil page reads as zeros.
+	// pages[i] holds bytes [i*pageSize, (i+1)*pageSize). An owned page is
+	// pageSize long; a shared one may be shorter (the exact-size tail set
+	// keeps), and the bytes it lacks read as zeros, as a nil page does.
 	pages [][]byte
 	// owned has bit i set when pages[i] belongs to this file alone and may
 	// be written in place. nil: no page is owned (all shared or nil).
@@ -79,13 +80,13 @@ func (d *fileData) readAt(buf []byte, pos int64) int {
 	n := 0
 	for n < len(buf) {
 		i, off := int(pos/pageSize), int(pos%pageSize)
-		var c int
-		if p := d.pages[i]; p != nil {
-			c = copy(buf[n:], p[off:])
-		} else {
-			c = min(len(buf)-n, pageSize-off)
-			clear(buf[n : n+c])
+		c := min(len(buf)-n, pageSize-off)
+		p := d.pages[i]
+		copied := 0
+		if off < len(p) {
+			copied = copy(buf[n:n+c], p[off:])
 		}
+		clear(buf[n+copied : n+c])
 		n += c
 		pos += int64(c)
 	}
@@ -147,8 +148,9 @@ func (d *fileData) truncate(size int64) {
 // reset empties the file.
 func (d *fileData) reset() { *d = fileData{} }
 
-// set makes data the file's contents, taking ownership of it: whole pages
-// are used in place, the last partial page is copied.
+// set makes data the file's contents, taking ownership of it, in place: a
+// small file costs its size, not a page. A partial last page stays unowned,
+// so a write copies it into a full page first.
 func (d *fileData) set(data []byte) {
 	d.reset()
 	if len(data) == 0 {
@@ -159,18 +161,12 @@ func (d *fileData) set(data []byte) {
 	d.owned = make([]uint64, (n+63)/64)
 	for i := range n {
 		lo := i * pageSize
-		if hi := lo + pageSize; hi <= len(data) {
-			d.pages[i] = data[lo:hi:hi]
-		} else {
-			d.pages[i] = make([]byte, pageSize)
-			copy(d.pages[i], data[lo:])
-		}
+		hi := min(lo+pageSize, len(data))
+		d.pages[i] = data[lo:hi:hi]
 	}
-	for w := range d.owned {
-		d.owned[w] = ^uint64(0)
-	}
-	if rem := n % 64; rem != 0 {
-		d.owned[len(d.owned)-1] = 1<<uint(rem) - 1
+	full := len(data) / pageSize
+	for i := range full {
+		d.owned[i/64] |= 1 << (uint(i) % 64)
 	}
 	d.size = int64(len(data))
 }

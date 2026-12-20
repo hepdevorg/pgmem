@@ -187,3 +187,28 @@ func TestTruncateThenGrowReadsZeros(t *testing.T) {
 		}
 	}
 }
+
+// A file set from a buffer keeps its exact size; writing into its partial
+// last page, or growing past it, copies that page and reads zeros after
+// the old end.
+func TestPutFileKeepsExactSizeTail(t *testing.T) {
+	fs := New()
+	fs.PutFile("/small", []byte("abc"), 0o644)
+	n, _ := fs.Lookup("/small")
+	if len(n.data.pages[0]) != 3 || n.data.ownedPages() != 0 {
+		t.Fatalf("tail page: len %d, owned %d", len(n.data.pages[0]), n.data.ownedPages())
+	}
+	if e := fs.Truncate("/small", 10); e != OK {
+		t.Fatal(e)
+	}
+	if got, _ := fs.ReadFile("/small"); !bytes.Equal(got, []byte("abc\x00\x00\x00\x00\x00\x00\x00")) {
+		t.Fatalf("grown: %q", got)
+	}
+	fd, _ := fs.Openat(AT_FDCWD, "/small", O_WRONLY, 0)
+	fs.Seek(fd, 1, SEEK_SET)
+	fs.Write(fd, []byte("Z"))
+	fs.Close(fd)
+	if got, _ := fs.ReadFile("/small"); !bytes.Equal(got, []byte("aZc\x00\x00\x00\x00\x00\x00\x00")) {
+		t.Fatalf("written: %q", got)
+	}
+}
