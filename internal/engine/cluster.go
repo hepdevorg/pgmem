@@ -228,7 +228,12 @@ func (cl *Cluster) Kill() {
 	// releasing the segment files (tens of MB of pages) takes a few
 	// milliseconds the caller need not wait for
 	go c.Close()
+	cl.release()
 }
+
+// release drops the stopped cluster's data directory and postmaster, which a
+// lingering client socket of a closed server would otherwise keep alive.
+func (cl *Cluster) release() { cl.fs, cl.pm = nil, nil }
 
 // Shutdown stops the cluster: a fast shutdown (SIGINT), then an immediate
 // one, then SIGKILL, waiting for every process to exit.
@@ -271,5 +276,6 @@ func (cl *Cluster) Shutdown(ctx context.Context) error {
 		}
 	}
 	go c.Close()
+	cl.release()
 	return err
 }

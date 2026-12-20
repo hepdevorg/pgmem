@@ -192,6 +192,10 @@ func (c *Cluster) spawn(parent *Host, forkarg, paramfile string) int32 {
 // postmaster-death pipe now reads as closed.
 func (p *Process) Exit(status int32) {
 	c := p.c
+	// An armed itimer's AfterFunc holds the Host, and with it the process's
+	// linear memory, until it fires: up to the longest timeout PostgreSQL
+	// set, often tens of seconds after the process is gone.
+	p.H.stopTimers()
 	p.FS.CloseAll()
 	c.detachAll(p.H)
 	c.mu.Lock()
@@ -595,6 +599,13 @@ func (c *Cluster) Close() {
 		delete(c.segs, id)
 	}
 	c.segByKey = map[int32]*Segment{}
+	// A client socket of a closed server may linger (pgmem.closeGrace) and
+	// keep the cluster reachable: let go of the processes, whose hosts hold
+	// their linear memory, and of everything queued for them.
+	c.dead = true
+	c.procs = map[int32]*Process{}
+	c.exited, c.postmaster = nil, nil
+	c.acceptQ, c.acceptWaiters = nil, map[*Host]struct{}{}
 }
 
 // ---- semaphores ----

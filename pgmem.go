@@ -248,6 +248,7 @@ func (s *Server) Close() error {
 	s.connsMu.Unlock()
 	s.bmu.Lock()
 	err := s.stopEngine()
+	s.fs = nil // lingering client sockets keep s; they need none of its data
 	s.bmu.Unlock()
 	if s.onClose != nil {
 		s.onClose()

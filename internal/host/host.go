@@ -1408,3 +1408,14 @@ func (h *Host) TimerPending() bool {
 	}
 	return false
 }
+
+// stopTimers disarms every itimer of an exiting process. Only the process's
+// own goroutine arms them, so it is the one caller.
+func (h *Host) stopTimers() {
+	for which, t := range h.timerFns {
+		if t != nil {
+			t.Stop()
+			h.timerFns[which] = nil
+		}
+	}
+}
