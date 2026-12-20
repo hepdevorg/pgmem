@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/shibukawa/pgmem/internal/aot/pgaot"
+	"github.com/shibukawa/pgmem/internal/assets"
 	"github.com/shibukawa/pgmem/internal/engine"
 	"github.com/shibukawa/pgmem/internal/pgdata"
 	"github.com/shibukawa/pgmem/internal/vfs"
@@ -34,30 +36,87 @@ const (
 	snapshotTrailer = ".pgmem-snapshot.sha256"
 	// maxHeaderBytes bounds the header LoadSnapshot reads.
 	maxHeaderBytes = 64 << 10
+	// maxEntryBytes bounds one file of a saved data directory: PostgreSQL splits
+	// relations into 1 GB segments, and WAL segments are smaller.
+	maxEntryBytes = 1 << 30
+	// maxSnapshotBytes bounds all the files of a saved data directory together;
+	// a loaded snapshot lives in memory.
+	maxSnapshotBytes = 64 << 30
+	// pgmemModule is this module's path, as build info names it.
+	pgmemModule = "github.com/shibukawa/pgmem"
 )
 
 // savedSnapshot is a saved snapshot's header.
 type savedSnapshot struct {
 	Format int `json:"format"`
-	// Engine identifies the bundled PostgreSQL build: the digest of the initdb
-	// image every data directory starts from, which changes with the catalog.
+	// Engine identifies the bundled PostgreSQL build (engineID).
 	Engine   string   `json:"engine"`
 	User     string   `json:"user"`
 	Database string   `json:"database"`
 	Params   []string `json:"params"`
 }
 
-// engineID is the digest of the bundled initdb image.
-var engineID = sync.OnceValue(func() string {
-	sum := sha256.Sum256(pgdata.TarZst)
-	return hex.EncodeToString(sum[:])
-})
+// engineID identifies the PostgreSQL build a data directory belongs to: the
+// digest of the backend's data segment, the share directory and the initdb image
+// every data directory starts from, and of pgmem's module version and sum when
+// the binary was built from a released module. A build from a local checkout
+// has no version; its artifacts still tell backends apart.
+var engineID = sync.OnceValue(func() string { return engineDigest(engineArtifacts(), moduleVersion()) })
+
+// engineArtifacts are the embedded artifacts of the PostgreSQL build.
+func engineArtifacts() [][]byte {
+	return [][]byte{pgaot.Data(), assets.ShareTarGz, pgdata.TarZst}
+}
+
+// moduleVersion is pgmem's module version and checksum in the running binary's
+// build info, or "" when it has none (a local checkout or replace).
+func moduleVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+
+	mod := &info.Main
+	for _, dep := range info.Deps {
+		if dep.Path == pgmemModule {
+			mod = dep
+		}
+	}
+
+	if mod.Replace != nil {
+		mod = mod.Replace
+	}
+
+	if mod.Sum == "" {
+		return ""
+	}
+
+	return mod.Path + "@" + mod.Version + " " + mod.Sum
+}
+
+// engineDigest digests artifacts and version, each length-prefixed.
+func engineDigest(artifacts [][]byte, version string) string {
+	d := sha256.New()
+
+	var n [8]byte
+
+	for _, part := range append(artifacts, []byte(version)) {
+		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
+		d.Write(n[:])
+		d.Write(part)
+	}
+
+	return hex.EncodeToString(d.Sum(nil))
+}
 
 // Save writes the snapshot's data directory to w as a tar stream, between a
 // header naming the PostgreSQL build and the options it was taken with and a
 // trailer carrying a digest of its contents. LoadSnapshot reads it back in
 // another process, which then forks it without running the setup that built
-// it (migrations, seed data) again.
+// it (migrations, seed data) again. It refuses a data directory holding
+// symbolic links: tablespaces live outside it and would not be saved. Save
+// works on a copy-on-write view of the snapshot, so Fork waits only while
+// that view is taken.
 func (sn *Snapshot) Save(w io.Writer) error {
 	if sn.closed.Load() {
 		return errors.New("pgmem: snapshot is closed")
@@ -77,7 +136,7 @@ func (sn *Snapshot) Save(w io.Writer) error {
 	}
 
 	digest := sha256.New()
-	err = sn.fs.Walk(engine.PGData, func(p string, st vfs.Stat, data []byte, target string) error {
+	err = sn.fs.Clone().Walk(engine.PGData, func(p string, st vfs.Stat, data []byte, _ string) error {
 		rel := strings.TrimPrefix(strings.TrimPrefix(p, engine.PGData), "/")
 		if rel == "" {
 			return nil
@@ -90,8 +149,7 @@ func (sn *Snapshot) Save(w io.Writer) error {
 			hdr.Typeflag = tar.TypeDir
 			data = nil
 		case vfs.S_IFLNK:
-			hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, target
-			data = nil
+			return fmt.Errorf("pgmem: cannot save %s: a symbolic link (a tablespace?) leaves the data directory", rel)
 		case vfs.S_IFREG:
 			hdr.Typeflag = tar.TypeReg
 		default:
@@ -198,6 +256,8 @@ func readData(ctx context.Context, tr *tar.Reader, fs *vfs.FS) error {
 
 	digest := sha256.New()
 
+	var total int64
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -229,14 +289,15 @@ func readData(ctx context.Context, tr *tar.Reader, fs *vfs.FS) error {
 			if _, errno := fs.MkdirAll(p, uint32(hdr.Mode)); errno != vfs.OK {
 				return fmt.Errorf("pgmem: mkdir %s: %w", p, errno)
 			}
-		case tar.TypeSymlink:
-			if errno := fs.Symlink(hdr.Linkname, p); errno != vfs.OK {
-				return fmt.Errorf("pgmem: symlink %s: %w", p, errno)
-			}
 		case tar.TypeReg:
-			data = make([]byte, hdr.Size)
-			if _, err = io.ReadFull(tr, data); err != nil {
-				return fmt.Errorf("pgmem: snapshot is truncated in %s: %w", hdr.Name, err)
+			total += hdr.Size
+			if hdr.Size < 0 || hdr.Size > maxEntryBytes || total > maxSnapshotBytes {
+				return fmt.Errorf("pgmem: snapshot entry %q is too large (%d bytes)", hdr.Name, hdr.Size)
+			}
+
+			// Read as the bytes arrive: a declared size allocates nothing the stream does not hold.
+			if data, err = io.ReadAll(tr); err != nil || int64(len(data)) != hdr.Size {
+				return fmt.Errorf("pgmem: snapshot is truncated in %s: %w", hdr.Name, errors.Join(err, io.ErrUnexpectedEOF))
 			}
 
 			if errno := fs.PutFile(p, data, uint32(hdr.Mode)); errno != vfs.OK {

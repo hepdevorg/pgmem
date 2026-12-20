@@ -189,6 +189,98 @@ func TestLoadSnapshotRefuses(t *testing.T) {
 	}
 }
 
+// LoadSnapshot refuses hostile entries after a valid header without writing
+// outside the data directory, allocating what the stream does not hold or
+// waiting for bytes that never come.
+func TestLoadSnapshotRefusesHostileEntries(t *testing.T) {
+	opts := pgmem.Options{Database: "app", User: "tester"}
+	saved := save(t, seeded(t, opts))
+	hdrs, data := entries(t, saved)
+	header := rewrite(t, hdrs[:1], data[:1])
+	header = header[:len(header)-1024] // no end-of-archive blocks
+	entry := func(h *tar.Header, body []byte) []byte {
+		var b bytes.Buffer
+		b.Write(header)
+		tw := tar.NewWriter(&b)
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			if _, err := tw.Write(body); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := tw.Flush(); err != nil && !strings.Contains(err.Error(), "missed writing") {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+
+	for _, c := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"traversal", entry(&tar.Header{Name: "../escape", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, []byte("x")), "leaves the data directory"},
+		{"absolute", entry(&tar.Header{Name: "/etc/escape", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, []byte("x")), "leaves the data directory"},
+		{"symlink", entry(&tar.Header{Name: "base/link", Typeflag: tar.TypeSymlink, Linkname: "/tmp", Mode: 0o777}, []byte{}), "has type"},
+		{"oversize", entry(&tar.Header{Name: "base/huge", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1 << 40}, nil), "too large"},
+		{"declared beyond the stream", entry(&tar.Header{Name: "base/short", Typeflag: tar.TypeReg, Mode: 0o600, Size: 256 << 20}, nil), "truncated"},
+		{"truncated header", saved[:300], "not a saved snapshot"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				snap, err := pgmem.LoadSnapshot(context.Background(), bytes.NewReader(c.data), opts, pgmem.SnapshotOptions{})
+				if err == nil {
+					snap.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("LoadSnapshot = %v, want an error naming %q", err, c.want)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("LoadSnapshot still runs after 30 s")
+			}
+		})
+	}
+}
+
+// Save refuses a snapshot whose data lives partly in a tablespace outside the
+// data directory, which it could not bring back.
+func TestSnapshotSaveRefusesTablespaces(t *testing.T) {
+	s := startServer(t, pgmem.Options{Database: "app", User: "tester"})
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, s.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	for _, q := range []string{
+		`CREATE TABLESPACE outside LOCATION '/tmp'`,
+		`CREATE TABLE spaced(id int) TABLESPACE outside`,
+		`INSERT INTO spaced VALUES (1), (2)`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := s.Snapshot(ctx, pgmem.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	if err := snap.Save(io.Discard); err == nil || !strings.Contains(err.Error(), "tablespace") {
+		t.Fatalf("Save = %v, want a refusal naming the tablespace", err)
+	}
+}
+
 // entries reads every entry of a tar stream.
 func entries(t *testing.T, b []byte) ([]*tar.Header, [][]byte) {
 	t.Helper()
