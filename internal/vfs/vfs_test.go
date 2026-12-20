@@ -20,7 +20,7 @@ func TestCloneCopyOnWrite(t *testing.T) {
 	// shared until written
 	sa, _ := src.Lookup("/data/a")
 	ca, _ := c.Lookup("/data/a")
-	if &sa.data[0] != &ca.data[0] || !sa.shared || !ca.shared {
+	if &sa.data.pages[0][0] != &ca.data.pages[0][0] || sa.data.ownedPages() != 0 || ca.data.ownedPages() != 0 {
 		t.Fatal("clone should share the bytes")
 	}
 
@@ -42,8 +42,8 @@ func TestCloneCopyOnWrite(t *testing.T) {
 	}
 	check(c, "/data/a", "Jello")
 	check(src, "/data/a", "hello")
-	if ca.shared || !sa.shared {
-		t.Fatalf("after the clone wrote: clone shared=%v source shared=%v", ca.shared, sa.shared)
+	if ca.data.ownedPages() != 1 || sa.data.ownedPages() != 0 {
+		t.Fatalf("after the clone wrote: clone owns %d pages, source %d", ca.data.ownedPages(), sa.data.ownedPages())
 	}
 
 	// append within capacity in the source must not leak into the clone
@@ -52,11 +52,11 @@ func TestCloneCopyOnWrite(t *testing.T) {
 	src.Close(fd)
 	sb, _ := src.Lookup("/data/b")
 	cb, _ := c.Lookup("/data/b")
-	if len(sb.data) != 101 || len(cb.data) != 100 || cb.data[99] != 7 {
-		t.Fatalf("append leaked: src %d clone %d", len(sb.data), len(cb.data))
+	if got, _ := c.ReadFile("/data/b"); sb.data.size != 101 || len(got) != 100 || got[99] != 7 {
+		t.Fatalf("append leaked: src %d clone %d", sb.data.size, cb.data.size)
 	}
-	if sb.shared {
-		t.Fatal("source should own its data after writing")
+	if sb.data.ownedPages() != 1 {
+		t.Fatal("source should own the page it wrote")
 	}
 
 	// O_TRUNC in the clone drops the shared bytes without copying them
@@ -96,18 +96,14 @@ func TestCloneCopyOnWrite(t *testing.T) {
 		t.Fatalf("source grew: %d", len(got))
 	}
 
-	// a shared file whose array has spare capacity (grown by earlier
-	// writes) is extended into a private array, not in place
+	// a shared file grown by earlier writes is extended into private
+	// pages, never in place
 	big := New()
 	fd, _ = big.Openat(AT_FDCWD, "/w", O_WRONLY|O_CREAT, 0o644)
 	for i := 0; i < 6; i++ {
 		big.Write(fd, bytes.Repeat([]byte{byte(i)}, 8192)) // 48 KB, capacity well above
 	}
 	big.Close(fd)
-	bn, _ := big.Lookup("/w")
-	if cap(bn.data) <= len(bn.data) {
-		t.Fatalf("test needs spare capacity: len %d cap %d", len(bn.data), cap(bn.data))
-	}
 	bc := big.Clone()
 	fd, _ = bc.Openat(AT_FDCWD, "/w", O_WRONLY|O_APPEND, 0)
 	if _, e := bc.Write(fd, bytes.Repeat([]byte{9}, 8192)); e != OK {
@@ -136,7 +132,58 @@ func TestCloneCopyOnWrite(t *testing.T) {
 	c5 := c4.Clone()
 	n4, _ := c4.Lookup("/data/a")
 	n5, _ := c5.Lookup("/data/a")
-	if &n4.data[0] != &n5.data[0] {
+	if &n4.data.pages[0][0] != &n5.data.pages[0][0] {
 		t.Fatal("clone of a clone should share")
+	}
+}
+
+// A write copies only the pages it touches: the rest stay shared with the
+// clone's source, which never sees the write.
+func TestClonePageCopyOnWrite(t *testing.T) {
+	src := New()
+	data := make([]byte, 16*pageSize)
+	for i := range data {
+		data[i] = byte(i / pageSize)
+	}
+	src.WriteFile("/wal", data, 0o644)
+	c := src.Clone()
+	fd, _ := c.Openat(AT_FDCWD, "/wal", O_RDWR, 0)
+	c.Seek(fd, 3*pageSize+10, SEEK_SET)
+	c.Write(fd, []byte{0xff, 0xfe})
+	c.Close(fd)
+	sn, _ := src.Lookup("/wal")
+	cn, _ := c.Lookup("/wal")
+	if cn.data.ownedPages() != 1 {
+		t.Fatalf("clone owns %d pages, want 1", cn.data.ownedPages())
+	}
+	for i := range 16 {
+		if same := &sn.data.pages[i][0] == &cn.data.pages[i][0]; same != (i != 3) {
+			t.Fatalf("page %d shared=%v", i, same)
+		}
+	}
+	got, _ := c.ReadFile("/wal")
+	if got[3*pageSize+10] != 0xff || got[3*pageSize+11] != 0xfe || got[3*pageSize] != 3 || got[4*pageSize] != 4 {
+		t.Fatal("clone contents wrong")
+	}
+	if orig, _ := src.ReadFile("/wal"); !bytes.Equal(orig, data) {
+		t.Fatal("source changed")
+	}
+}
+
+// Bytes a truncate cut off read as zeros once the file grows again, in an
+// owned page and in one shared with a clone.
+func TestTruncateThenGrowReadsZeros(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		fs := New()
+		fs.WriteFile("/f", bytes.Repeat([]byte{7}, pageSize+100), 0o644)
+		if shared {
+			_ = fs.Clone()
+		}
+		fs.Truncate("/f", pageSize+5)
+		fs.Truncate("/f", 2*pageSize)
+		got, _ := fs.ReadFile("/f")
+		if len(got) != 2*pageSize || got[pageSize+4] != 7 || !bytes.Equal(got[pageSize+5:], make([]byte, pageSize-5)) {
+			t.Fatalf("shared=%v: tail not zero", shared)
+		}
 	}
 }

@@ -154,10 +154,9 @@ type Node struct {
 	name     string
 	parent   *Node
 	children map[string]*Node
-	data     []byte
-	// shared: data's backing array belongs to this node and to a node in
-	// another tree (see Clone); it is copied before the first write.
-	shared bool
+	// data: a regular file's contents, shared page by page with the
+	// nodes of other trees (see Clone) until written.
+	data   fileData
 	target string // symlink target
 	mtime  time.Time
 	pipe   *pipeBuf
@@ -443,16 +442,12 @@ func (fs *FS) openatLocked(dirfd int32, p string, flags int32, mode uint32) (int
 		return -1, EISDIR
 	}
 	if flags&O_TRUNC != 0 && node.kind == KindReg {
-		if node.shared {
-			node.data, node.shared = nil, false
-		} else {
-			node.data = node.data[:0]
-		}
+		node.data.reset()
 		node.mtime = fs.now()
 	}
 	f := &File{node: node, flags: flags}
 	if flags&O_APPEND != 0 {
-		f.pos = int64(len(node.data))
+		f.pos = node.data.size
 	}
 	return fs.allocFD(f, 0), OK
 }
@@ -593,10 +588,7 @@ func (fs *FS) readLocked(fd int32, buf []byte) (int, Errno) {
 	n := f.node
 	switch n.kind {
 	case KindReg:
-		if f.pos >= int64(len(n.data)) {
-			return 0, OK
-		}
-		c := copy(buf, n.data[f.pos:])
+		c := n.data.readAt(buf, f.pos)
 		f.pos += int64(c)
 		return c, OK
 	case KindDir:
@@ -648,9 +640,9 @@ func (fs *FS) writeLocked(fd int32, buf []byte) (int, Errno) {
 	switch n.kind {
 	case KindReg:
 		if f.flags&O_APPEND != 0 {
-			f.pos = int64(len(n.data))
+			f.pos = n.data.size
 		}
-		writeAt(n, f.pos, buf)
+		n.data.writeAt(buf, f.pos)
 		f.pos += int64(len(buf))
 		n.mtime = fs.now()
 		return len(buf), OK
@@ -678,52 +670,6 @@ func (fs *FS) writeLocked(fd int32, buf []byte) (int, Errno) {
 	return 0, EINVAL
 }
 
-func writeAt(n *Node, pos int64, buf []byte) {
-	end := pos + int64(len(buf))
-	if end > int64(len(n.data)) {
-		// Growing: a shared slice must not be extended in place even
-		// within its capacity (the other tree may extend it too), so a
-		// shared file gets a private, larger array; an owned one grows
-		// only when its capacity runs out.
-		if n.shared || end > int64(cap(n.data)) {
-			cur := int64(cap(n.data))
-			if n.shared {
-				cur = int64(len(n.data))
-			}
-			nd := make([]byte, end, growCap(cur, end))
-			copy(nd, n.data)
-			n.data, n.shared = nd, false
-		} else {
-			n.data = n.data[:end]
-		}
-	} else {
-		n.own()
-	}
-	copy(n.data[pos:], buf)
-}
-
-// own gives n a private copy of its data before an in-place write. After
-// Clone the bytes of a file are shared by both trees until one of them
-// writes it, so a fork costs the tree, not the data, and a file the guest
-// never writes is never copied.
-func (n *Node) own() {
-	if n.shared {
-		n.data = bytes.Clone(n.data)
-		n.shared = false
-	}
-}
-
-func growCap(cur, need int64) int64 {
-	c := cur * 2
-	if c < need {
-		c = need
-	}
-	if c < 8192 {
-		c = 8192
-	}
-	return c
-}
-
 // Seek implements lseek(2).
 func (fs *FS) Seek(fd int32, offset int64, whence int32) (int64, Errno) {
 	fs.mu.Lock()
@@ -747,7 +693,7 @@ func (fs *FS) seekLocked(fd int32, offset int64, whence int32) (int64, Errno) {
 	case SEEK_CUR:
 		np = f.pos + offset
 	case SEEK_END:
-		np = int64(len(f.node.data)) + offset
+		np = f.node.data.size + offset
 	default:
 		return 0, EINVAL
 	}
@@ -780,7 +726,7 @@ func (fs *FS) statNode(n *Node) Stat {
 	switch n.kind {
 	case KindReg:
 		st.Mode = S_IFREG | n.perm
-		st.Size = int64(len(n.data))
+		st.Size = n.data.size
 	case KindDir:
 		st.Mode = S_IFDIR | n.perm
 		st.Size = 4096
@@ -1108,11 +1054,7 @@ func (fs *FS) truncateNode(n *Node, size int64) Errno {
 	if size < 0 {
 		return EINVAL
 	}
-	if size <= int64(len(n.data)) {
-		n.data = n.data[:size]
-	} else {
-		writeAt(n, size-1, []byte{0})
-	}
+	n.data.truncate(size)
 	n.mtime = fs.now()
 	return OK
 }
@@ -1335,7 +1277,7 @@ func (fs *FS) writeFileLocked(p string, data []byte, perm uint32) Errno {
 	} else if n.kind != KindReg {
 		return EISDIR
 	}
-	n.data, n.shared = bytes.Clone(data), false
+	n.data.set(bytes.Clone(data))
 	n.mtime = fs.now()
 	return OK
 }
@@ -1366,7 +1308,7 @@ func (fs *FS) putFileLocked(p string, data []byte, perm uint32) Errno {
 	} else if n.kind != KindReg {
 		return EISDIR
 	}
-	n.data, n.shared = data, false
+	n.data.set(data)
 	n.mtime = fs.now()
 	return OK
 }
@@ -1386,7 +1328,7 @@ func (fs *FS) readFileLocked(p string) ([]byte, Errno) {
 	if n.kind != KindReg {
 		return nil, EISDIR
 	}
-	return append([]byte(nil), n.data...), OK
+	return n.data.bytes(), OK
 }
 
 // Exists reports whether a path resolves.
@@ -1429,7 +1371,11 @@ func (fs *FS) walkLocked(root string, fn func(path string, st Stat, data []byte,
 }
 
 func (fs *FS) walkTree(n *Node, fn func(string, Stat, []byte, string) error) error {
-	if err := fn(fs.pathOf(n), fs.statNode(n), n.data, n.target); err != nil {
+	var data []byte
+	if n.kind == KindReg {
+		data = n.data.bytes()
+	}
+	if err := fn(fs.pathOf(n), fs.statNode(n), data, n.target); err != nil {
 		return err
 	}
 	if n.kind == KindDir {
@@ -1607,7 +1553,7 @@ func (fs *FS) removeAllLocked(p string) Errno {
 // Clone returns a copy of the filesystem tree with a fresh fd table. Used
 // to fork a pristine data directory for each test database. The tree is
 // copied; file contents are shared with the source until either side
-// writes a file (copy on write, see Node.own), so cloning a data
+// writes a page of a file (copy on write, see fileData), so cloning a data
 // directory costs its node count, not its size.
 func (fs *FS) Clone() *FS {
 	fs.mu.Lock()
@@ -1630,14 +1576,14 @@ func (fs *FS) Clone() *FS {
 func cloneNode(n *Node, parent *Node) *Node {
 	c := *n
 	c.parent = parent
-	if n.data != nil {
-		// The source is only written to when it is not already shared,
-		// so a snapshot that many forks clone at once is read, not
-		// written, here.
-		if !n.shared {
-			n.shared = true
-		}
-		c.shared = true
+	if n.data.size > 0 {
+		// Both trees now hold the pages. The source is only written to
+		// when it still owns some, so a snapshot that many forks clone at
+		// once is read, not written, here.
+		n.data.share()
+		c.data = n.data.clone()
+	} else {
+		c.data = fileData{}
 	}
 	if n.pipe != nil {
 		c.pipe = &pipeBuf{buf: append([]byte(nil), n.pipe.buf...)}
