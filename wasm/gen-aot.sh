@@ -114,5 +114,6 @@ python3 "$HERE/compress-aot-data.py" \
 mv "$ROOT/internal/aot/pgaot/data.bin.tmp" "$ROOT/internal/aot/pgaot/data.bin"
 cp "$HERE/aot-data.go.txt" "$ROOT/internal/aot/pgaot/data_compressed.go"
 gofmt -w "$ROOT/internal/aot"/*_gen.go
+"$HERE/aot-digest.sh"
 (cd "$ROOT" && go build ./internal/aot)
 echo "== done: $(du -sh "$ROOT/internal/aot/pgaot" | cut -f1) of generated Go"

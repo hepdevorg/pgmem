@@ -58,6 +58,17 @@ session; pgmem re-creates their named prepared statements and LISTEN
 registrations. `srv.Restore(ctx, snap)` does the same with any snapshot of
 the same database, and a reset with nothing to undo returns at once.
 
+A snapshot can outlive its process: `snap.Save(w)` writes its data
+directory as a tar stream, and `pgmem.LoadSnapshot(ctx, r, opts, sopts)`
+reads it back in another process, ready to fork, without running the
+schema setup again. A test binary can cache its migrated template on disk
+this way. The stream starts with a header naming the bundled PostgreSQL
+build and the user, database and params it was taken with, and ends with a
+digest of its contents. `LoadSnapshot` refuses a stream from another build
+or with other options, and one that is truncated or altered. A small
+database saves to about 48 MB, most of it WAL segments, and loads in about
+60 ms.
+
 Connecting over loopback TCP works with every driver. For pgx you can
 skip the kernel entirely with the in-process dialer, which makes small
 queries about three times faster:
