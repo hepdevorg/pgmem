@@ -1,0 +1,260 @@
+package pgmem_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shibukawa/pgmem"
+)
+
+// state is what a fork shows of the schema a test built: catalog, rows,
+// sequences, roles and row-level security, as one comparable text.
+func state(t *testing.T, dsn string) string {
+	t.Helper()
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+
+	var b strings.Builder
+	for _, q := range []string{
+		`SELECT string_agg(relname||':'||relkind::text||':'||relrowsecurity||':'||relforcerowsecurity, ',' ORDER BY relname)
+		 FROM pg_class WHERE relnamespace='public'::regnamespace`,
+		`SELECT string_agg(polname||':'||pg_get_expr(polqual, polrelid), ',' ORDER BY polname) FROM pg_policy`,
+		`SELECT string_agg(rolname||':'||rolcanlogin||':'||rolbypassrls, ',' ORDER BY rolname)
+		 FROM pg_roles WHERE rolname LIKE 'app_%'`,
+		`SELECT string_agg(id||':'||tenant||':'||note, ',' ORDER BY id) FROM items`,
+		`SELECT last_value||':'||is_called FROM items_id_seq`,
+	} {
+		var v *string
+		if err := c.QueryRow(ctx, q).Scan(&v); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if v != nil {
+			b.WriteString(*v)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// seeded starts a server and builds a schema with a sequence, a role, rows
+// and forced row-level security, then snapshots it.
+func seeded(t *testing.T, opts pgmem.Options) *pgmem.Snapshot {
+	t.Helper()
+	s := startServer(t, opts)
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, s.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	for _, q := range []string{
+		`CREATE ROLE app_reader LOGIN PASSWORD 'p' NOBYPASSRLS`,
+		`CREATE TABLE items(id bigserial PRIMARY KEY, tenant int NOT NULL, note text NOT NULL)`,
+		`ALTER TABLE items ENABLE ROW LEVEL SECURITY`,
+		`ALTER TABLE items FORCE ROW LEVEL SECURITY`,
+		`CREATE POLICY tenant_rows ON items USING (tenant = current_setting('app.tenant')::int)`,
+		`GRANT SELECT ON items TO app_reader`,
+		`INSERT INTO items(tenant, note) VALUES (1, 'a'), (1, 'b'), (2, 'c')`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := s.Snapshot(ctx, pgmem.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { snap.Close() })
+	return snap
+}
+
+func fork(t *testing.T, snap *pgmem.Snapshot) *pgmem.Server {
+	t.Helper()
+	f, err := snap.Fork(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func save(t *testing.T, snap *pgmem.Snapshot) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := snap.Save(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// A loaded snapshot forks the same database as the snapshot that was saved:
+// catalog, rows, sequences, roles and row-level security, which still applies.
+func TestSnapshotSaveLoad(t *testing.T) {
+	opts := pgmem.Options{Database: "app", User: "tester"}
+	live := seeded(t, opts)
+	saved := save(t, live)
+	t.Logf("saved %d bytes", len(saved))
+
+	start := time.Now()
+	loaded, err := pgmem.LoadSnapshot(context.Background(), bytes.NewReader(saved), opts, pgmem.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("loaded in %s", time.Since(start))
+	defer loaded.Close()
+
+	a, b := fork(t, live), fork(t, loaded)
+	if got, want := state(t, b.DSN()), state(t, a.DSN()); got != want {
+		t.Fatalf("loaded fork shows\n%s\nlive fork shows\n%s", got, want)
+	}
+
+	// The sequence continues where it was, and the policy filters as before.
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, strings.Replace(b.DSN(), "tester@", "app_reader:p@", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, err := c.Exec(ctx, `SET app.tenant = '1'`); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM items`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("app_reader sees %d rows of tenant 1 (%v), want 2", n, err)
+	}
+	owner, err := pgx.Connect(ctx, b.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close(ctx)
+	if _, err := owner.Exec(ctx, `SET app.tenant = '1'`); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := owner.QueryRow(ctx, `INSERT INTO items(tenant, note) VALUES (1, 'd') RETURNING id`).
+		Scan(&id); err != nil || id != 4 {
+		t.Fatalf("next id %d (%v), want 4", id, err)
+	}
+}
+
+// LoadSnapshot refuses a stream of other options or another format, and one
+// that is truncated, altered or not a saved snapshot at all.
+func TestLoadSnapshotRefuses(t *testing.T) {
+	opts := pgmem.Options{Database: "app", User: "tester"}
+	saved := save(t, seeded(t, opts))
+	load := func(b []byte, o pgmem.Options) error {
+		snap, err := pgmem.LoadSnapshot(context.Background(), bytes.NewReader(b), o, pgmem.SnapshotOptions{})
+		if err == nil {
+			snap.Close()
+		}
+		return err
+	}
+
+	if err := load(saved, opts); err != nil {
+		t.Fatalf("the saved stream itself: %v", err)
+	}
+
+	for _, c := range []struct {
+		name string
+		data []byte
+		opts pgmem.Options
+		want string
+	}{
+		{"other database", saved, pgmem.Options{Database: "other", User: "tester"}, "database"},
+		{"other params", saved, pgmem.Options{Database: "app", User: "tester", Params: []string{"-c", "work_mem=8MB"}}, "params"},
+		{"other format", rewriteHeader(t, saved, `"format":1`, `"format":2`), opts, "format"},
+		{"other build", rewriteHeader(t, saved, `"engine":"`, `"engine":"0`), opts, "another PostgreSQL build"},
+		{"truncated mid-entry", saved[:len(saved)/2], opts, "truncated"},
+		{"truncated at an entry", dropTrailer(t, saved), opts, "truncated"},
+		{"altered contents", flipLastFileByte(t, saved), opts, "digest"},
+		{"not a snapshot", []byte("hello"), opts, "not a saved snapshot"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := load(c.data, c.opts)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("LoadSnapshot = %v, want an error naming %q", err, c.want)
+			}
+		})
+	}
+}
+
+// entries reads every entry of a tar stream.
+func entries(t *testing.T, b []byte) ([]*tar.Header, [][]byte) {
+	t.Helper()
+	tr := tar.NewReader(bytes.NewReader(b))
+	var hdrs []*tar.Header
+	var data [][]byte
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return hdrs, data
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdrs, data = append(hdrs, h), append(data, d)
+	}
+}
+
+func rewrite(t *testing.T, hdrs []*tar.Header, data [][]byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	tw := tar.NewWriter(&b)
+	for i, h := range hdrs {
+		h.Size = int64(len(data[i]))
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func rewriteHeader(t *testing.T, b []byte, old, new string) []byte {
+	t.Helper()
+	hdrs, data := entries(t, b)
+	if !bytes.Contains(data[0], []byte(old)) {
+		t.Fatalf("header %s has no %s", data[0], old)
+	}
+	data[0] = bytes.Replace(data[0], []byte(old), []byte(new), 1)
+	return rewrite(t, hdrs, data)
+}
+
+func dropTrailer(t *testing.T, b []byte) []byte {
+	t.Helper()
+	hdrs, data := entries(t, b)
+	return rewrite(t, hdrs[:len(hdrs)-1], data[:len(data)-1])
+}
+
+func flipLastFileByte(t *testing.T, b []byte) []byte {
+	t.Helper()
+	hdrs, data := entries(t, b)
+	for i := len(hdrs) - 2; i > 0; i-- {
+		if hdrs[i].Typeflag == tar.TypeReg && len(data[i]) > 0 {
+			data[i][len(data[i])-1] ^= 0xff
+			return rewrite(t, hdrs, data)
+		}
+	}
+	t.Fatal("no file to alter")
+	return nil
+}
