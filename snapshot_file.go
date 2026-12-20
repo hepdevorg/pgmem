@@ -57,23 +57,33 @@ type savedSnapshot struct {
 }
 
 // engineID identifies the PostgreSQL build a data directory belongs to: the
-// digest of the backend's data segment, the share directory and the initdb image
-// every data directory starts from, and of pgmem's module version and sum when
-// the binary was built from a released module. A build from a local checkout
-// has no version; its artifacts still tell backends apart.
-var engineID = sync.OnceValue(func() string { return engineDigest(engineArtifacts(), moduleVersion()) })
+// digest of the generated backend (pgaot.ModuleDigest: its code and data
+// segment), the share directory and the initdb image every data directory
+// starts from, and of the pgmem build (buildVersion).
+var engineID = sync.OnceValues(func() (string, error) {
+	info, _ := debug.ReadBuildInfo()
+
+	version, err := buildVersion(info)
+	if err != nil {
+		return "", err
+	}
+
+	return engineDigest(engineArtifacts(), version), nil
+})
 
 // engineArtifacts are the embedded artifacts of the PostgreSQL build.
 func engineArtifacts() [][]byte {
-	return [][]byte{pgaot.Data(), assets.ShareTarGz, pgdata.TarZst}
+	return [][]byte{[]byte(pgaot.ModuleDigest), assets.ShareTarGz, pgdata.TarZst}
 }
 
-// moduleVersion is pgmem's module version and checksum in the running binary's
-// build info, or "" when it has none (a local checkout or replace).
-func moduleVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return ""
+// buildVersion names the pgmem build in info: its module version and checksum
+// when it is a released module, else its VCS revision when pgmem is the main
+// module, else "" (go test binaries, path replaces), which leaves the
+// artifacts to tell builds apart. A main module built from a modified checkout
+// cannot name its build, so it neither saves nor loads snapshots.
+func buildVersion(info *debug.BuildInfo) (string, error) {
+	if info == nil {
+		return "", nil
 	}
 
 	mod := &info.Main
@@ -87,11 +97,34 @@ func moduleVersion() string {
 		mod = mod.Replace
 	}
 
-	if mod.Sum == "" {
-		return ""
+	if mod.Sum != "" {
+		return mod.Path + "@" + mod.Version + " " + mod.Sum, nil
 	}
 
-	return mod.Path + "@" + mod.Version + " " + mod.Sum
+	if info.Main.Path != pgmemModule {
+		return "", nil
+	}
+
+	var revision, modified string
+
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value
+		}
+	}
+
+	if modified == "true" {
+		return "", errors.New("pgmem: built from a modified checkout, a snapshot cannot name its build; commit or build with -buildvcs=false")
+	}
+
+	if revision == "" {
+		return "", nil
+	}
+
+	return "vcs " + revision, nil
 }
 
 // engineDigest digests artifacts and version, each length-prefixed.
@@ -122,8 +155,13 @@ func (sn *Snapshot) Save(w io.Writer) error {
 		return errors.New("pgmem: snapshot is closed")
 	}
 
+	build, err := engineID()
+	if err != nil {
+		return err
+	}
+
 	header, err := json.Marshal(savedSnapshot{
-		Format: snapshotFormat, Engine: engineID(), User: sn.opts.User, Database: sn.opts.Database,
+		Format: snapshotFormat, Engine: build, User: sn.opts.User, Database: sn.opts.Database,
 		Params: sn.opts.Params,
 	})
 	if err != nil {
@@ -232,12 +270,17 @@ func readHeader(tr *tar.Reader, opts Options) error {
 		return fmt.Errorf("pgmem: read snapshot header: %w", err)
 	}
 
+	build, err := engineID()
+	if err != nil {
+		return err
+	}
+
 	switch {
 	case saved.Format != snapshotFormat:
 		return fmt.Errorf("pgmem: snapshot format %d, want %d", saved.Format, snapshotFormat)
-	case saved.Engine != engineID():
+	case saved.Engine != build:
 		return fmt.Errorf("pgmem: snapshot was saved by another PostgreSQL build (%.12s, this is %.12s)",
-			saved.Engine, engineID())
+			saved.Engine, build)
 	case saved.User != opts.User || saved.Database != opts.Database:
 		return fmt.Errorf("pgmem: snapshot is of user %q, database %q, not %q, %q",
 			saved.User, saved.Database, opts.User, opts.Database)
@@ -290,6 +333,14 @@ func readData(ctx context.Context, tr *tar.Reader, fs *vfs.FS) error {
 				return fmt.Errorf("pgmem: mkdir %s: %w", p, errno)
 			}
 		case tar.TypeReg:
+			// Go's reader expands a PAX sparse entry's holes as it reads, beyond the
+			// stream's bytes; Save never writes one.
+			for key := range hdr.PAXRecords {
+				if strings.HasPrefix(key, "GNU.sparse.") {
+					return fmt.Errorf("pgmem: snapshot entry %q is sparse", hdr.Name)
+				}
+			}
+
 			total += hdr.Size
 			if hdr.Size < 0 || hdr.Size > maxEntryBytes || total > maxSnapshotBytes {
 				return fmt.Errorf("pgmem: snapshot entry %q is too large (%d bytes)", hdr.Name, hdr.Size)

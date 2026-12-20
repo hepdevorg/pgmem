@@ -4,7 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +199,13 @@ func TestLoadSnapshotRefuses(t *testing.T) {
 func TestLoadSnapshotRefusesHostileEntries(t *testing.T) {
 	opts := pgmem.Options{Database: "app", User: "tester"}
 	saved := save(t, seeded(t, opts))
+	// The first load starts the shared engine, so the cases measure only themselves.
+	warm, err := pgmem.LoadSnapshot(context.Background(), bytes.NewReader(saved), opts, pgmem.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm.Close()
+
 	hdrs, data := entries(t, saved)
 	header := rewrite(t, hdrs[:1], data[:1])
 	header = header[:len(header)-1024] // no end-of-archive blocks
@@ -227,10 +238,13 @@ func TestLoadSnapshotRefusesHostileEntries(t *testing.T) {
 		{"absolute", entry(&tar.Header{Name: "/etc/escape", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, []byte("x")), "leaves the data directory"},
 		{"symlink", entry(&tar.Header{Name: "base/link", Typeflag: tar.TypeSymlink, Linkname: "/tmp", Mode: 0o777}, []byte{}), "has type"},
 		{"oversize", entry(&tar.Header{Name: "base/huge", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1 << 40}, nil), "too large"},
-		{"declared beyond the stream", entry(&tar.Header{Name: "base/short", Typeflag: tar.TypeReg, Mode: 0o600, Size: 256 << 20}, nil), "truncated"},
+		{"declared beyond the stream", entry(&tar.Header{Name: "base/short", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1 << 30}, nil), "truncated"},
+		{"sparse", append(append(slices.Clone(header), sparseEntry("base/sparse", 1<<30)...), make([]byte, 1024)...), "sparse"},
 		{"truncated header", saved[:300], "not a saved snapshot"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
 			done := make(chan error, 1)
 			go func() {
 				snap, err := pgmem.LoadSnapshot(context.Background(), bytes.NewReader(c.data), opts, pgmem.SnapshotOptions{})
@@ -244,11 +258,58 @@ func TestLoadSnapshotRefusesHostileEntries(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), c.want) {
 					t.Fatalf("LoadSnapshot = %v, want an error naming %q", err, c.want)
 				}
+				// Refusing allocates about what the stream holds, not what it declares.
+				runtime.ReadMemStats(&after)
+				if grew := after.TotalAlloc - before.TotalAlloc; grew > 256<<20 {
+					t.Fatalf("LoadSnapshot allocated %d MB refusing a %d KB stream", grew>>20, len(c.data)>>10)
+				}
 			case <-time.After(30 * time.Second):
 				t.Fatal("LoadSnapshot still runs after 30 s")
 			}
 		})
 	}
+}
+
+// sparseEntry is a PAX 1.0 sparse file of size bytes, all hole: a few hundred
+// bytes that Go's tar reader expands to size zeros. tar.Writer drops GNU.sparse
+// records, so the blocks are written by hand.
+func sparseEntry(name string, size int64) []byte {
+	var records strings.Builder
+	for _, kv := range [][2]string{
+		{"GNU.sparse.major", "1"}, {"GNU.sparse.minor", "0"}, {"GNU.sparse.name", name},
+		{"GNU.sparse.realsize", strconv.FormatInt(size, 10)},
+	} {
+		rec := " " + kv[0] + "=" + kv[1] + "\n"
+		n := len(rec) + 1
+		for len(strconv.Itoa(n))+len(rec) != n {
+			n++
+		}
+		records.WriteString(strconv.Itoa(n) + rec)
+	}
+	sparseMap := "1\n" + strconv.FormatInt(size, 10) + "\n0\n" // one empty region at the end
+	return append(rawEntry(tar.TypeXHeader, "PaxHeaders/"+name, []byte(records.String())),
+		rawEntry(tar.TypeReg, name, append([]byte(sparseMap), make([]byte, 512-len(sparseMap))...))...)
+}
+
+// rawEntry is one ustar header block for name and its padded body.
+func rawEntry(typeflag byte, name string, body []byte) []byte {
+	b := make([]byte, 512, 512+(len(body)+511)/512*512)
+	copy(b[0:100], name)
+	copy(b[100:], "0000644\x00")
+	copy(b[108:], "0000000\x00")
+	copy(b[116:], "0000000\x00")
+	copy(b[124:], fmt.Sprintf("%011o\x00", len(body)))
+	copy(b[136:], "00000000000\x00")
+	copy(b[148:], "        ")
+	b[156] = typeflag
+	copy(b[257:], "ustar\x0000")
+	sum := 0
+	for _, c := range b {
+		sum += int(c)
+	}
+	copy(b[148:], fmt.Sprintf("%06o\x00 ", sum))
+	b = append(b, body...)
+	return append(b, make([]byte, cap(b)-len(b))...)
 }
 
 // Save refuses a snapshot whose data lives partly in a tablespace outside the
